@@ -81,20 +81,34 @@ ALTER TABLE reading ENABLE ROW LEVEL SECURITY;
 ALTER TABLE users   ENABLE ROW LEVEL SECURITY;
 ```
 
-Com o RLS ativo e nenhuma política permissiva criada, qualquer acesso pela **chave
-pública (anon)** passa a devolver zero linhas. O servidor da aplicação continua
-funcionando porque se conecta direto ao PostgreSQL com o usuário `postgres`, que
-não é submetido ao RLS.
+Já aplicado. O script completo, com a conferência e o roteiro de demonstração,
+está em [rls.sql](rls.sql).
 
-Isso dá uma demonstração ao vivo para a apresentação: mostrar no painel, ou via
-`curl` na API REST do Supabase com a chave anon, que uma consulta a `lists` não
-retorna nada — enquanto a aplicação continua lendo e gravando normalmente.
+**São duas camadas independentes**, e vale saber a diferença na hora de apresentar:
 
-**Observação honesta para a apresentação:** esta configuração protege contra acesso
-externo com a chave pública, mas o isolamento *entre usuários* é garantido pela
-aplicação (cada consulta filtra por `user_id`, e a sessão vem de um cookie
-assinado), não por `auth.uid()`. Usar `auth.uid()` exigiria migrar a autenticação
-para o Supabase Auth, o que não foi feito nesta entrega.
+| Camada | O que faz |
+| --- | --- |
+| Permissões de tabela (`GRANT`) | Os papéis `anon` e `authenticated`, usados pela API REST do Supabase, nunca receberam `SELECT` nestas tabelas. Uma requisição com a chave pública é recusada por falta de permissão. |
+| Row-Level Security | Com o RLS ativo e nenhuma política permissiva, esses papéis não enxergam linha alguma — mesmo que um `GRANT` seja concedido por engano depois. |
+
+Como as tabelas foram criadas por SQL direto (pelo `initDb()`), e não pelo painel,
+elas já nasceram sem permissão para os papéis públicos. Ou seja: **mesmo antes do
+RLS a API pública não lia nada.** O RLS é a segunda barreira, não a primeira.
+
+Por isso a demonstração não é "com a chave pública não vem nada" — isso já era
+verdade. O contraste que mostra o RLS trabalhando está na seção 3 do `rls.sql`:
+conceder a permissão de leitura dentro de uma transação, ler como `anon` com e sem
+RLS, e comparar os números. Tudo roda dentro de `BEGIN`/`ROLLBACK`, então nada
+permanece no banco — em PostgreSQL o DDL também é transacional.
+
+A aplicação continua funcionando porque conecta como `postgres`, dona das tabelas,
+e o dono ignora o RLS por padrão.
+
+**Observação honesta para a apresentação:** o isolamento *entre usuários* é
+garantido pela aplicação (cada consulta filtra por `user_id`, e a sessão vem de um
+cookie assinado), não por `auth.uid()`. Usar `auth.uid()` exigiria migrar a
+autenticação para o Supabase Auth, o que não foi feito nesta entrega — o caminho
+está documentado na seção 4 do `rls.sql`.
 
 ## O que mudou no código
 
