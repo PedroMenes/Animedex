@@ -176,6 +176,17 @@
         <p class="subtitle">Seu perfil de otaku</p>
       </div>
 
+      <div class="pref-card">
+        <div class="pref-text">
+          <span class="pref-title">Ocultar obras adultas</span>
+          <span class="pref-sub">Esconde títulos marcados como +18 na busca, nas recomendações, no calendário e na sua lista.</span>
+        </div>
+        <label class="switch" title="Ocultar obras adultas">
+          <input type="checkbox" id="pref-hide-adult" checked />
+          <span class="switch-track"></span>
+        </label>
+      </div>
+
       <div class="stats-overview-grid">
         <div class="stat-card stat-card--brand">
           <span class="stat-label">Horas assistidas</span>
@@ -311,6 +322,7 @@
         <input type="hidden" id="form-duration" />
         <input type="hidden" id="form-studio" />
         <input type="hidden" id="form-year" />
+        <input type="hidden" id="form-is-adult" />
 
         <!-- Status -->
         <div class="form-row">

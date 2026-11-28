@@ -1641,3 +1641,56 @@ body {
   .modal-cover { width: 104px; }
   .modal-anime-info { gap: 14px; }
 }
+
+/* ── Preferências do perfil ──────────────────────────────── */
+.pref-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 20px;
+  margin-bottom: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+.pref-text { display: flex; flex-direction: column; gap: 3px; }
+.pref-title { font-weight: 600; font-size: 14px; }
+.pref-sub { color: var(--text-muted); font-size: 12.5px; }
+
+/* Interruptor: o checkbox some e a trilha desenha o estado */
+.switch { position: relative; flex-shrink: 0; cursor: pointer; }
+.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch-track {
+  display: block;
+  width: 44px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  transition: background .18s ease, border-color .18s ease;
+}
+.switch-track::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  transition: transform .18s ease, background .18s ease;
+}
+.switch input:checked + .switch-track {
+  background: var(--brand-soft);
+  border-color: var(--brand);
+}
+.switch input:checked + .switch-track::after {
+  transform: translateX(20px);
+  background: var(--brand);
+}
+.switch input:focus-visible + .switch-track { outline: 2px solid var(--brand-light); outline-offset: 2px; }
+
+@media (max-width: 560px) {
+  .pref-card { flex-direction: column; align-items: flex-start; gap: 12px; }
+}

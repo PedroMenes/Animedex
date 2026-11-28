@@ -64,11 +64,14 @@ async function initDb() {
   const epoch = pool ? 'BIGINT' : 'INTEGER';
 
   const ddl = [
+    // hide_adult: 1 oculta obras marcadas como adultas. O padrão é ocultar,
+    // que é a escolha segura para quem abre o app na frente de outras pessoas.
     `CREATE TABLE IF NOT EXISTS users (
        id            TEXT PRIMARY KEY,
        username      TEXT UNIQUE NOT NULL,
        password_hash TEXT NOT NULL,
-       created_at    ${epoch} NOT NULL
+       created_at    ${epoch} NOT NULL,
+       hide_adult    INTEGER NOT NULL DEFAULT 1
      )`,
     `CREATE TABLE IF NOT EXISTS lists (
        user_id    TEXT NOT NULL,
@@ -91,9 +94,18 @@ async function initDb() {
 
   if (pool) {
     for (const sql of ddl) await pool.query(sql);
+    // Bancos criados antes desta coluna existir
+    await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS hide_adult INTEGER NOT NULL DEFAULT 1');
     return;
   }
   await turso.batch(ddl.map(sql => ({ sql, args: [] })), 'write');
+  // O SQLite não tem ADD COLUMN IF NOT EXISTS: se a coluna já existe, ele
+  // reclama de nome duplicado, e aí não há nada a fazer mesmo.
+  try {
+    await turso.execute('ALTER TABLE users ADD COLUMN hide_adult INTEGER NOT NULL DEFAULT 1');
+  } catch (err) {
+    if (!/duplicate column/i.test(err.message)) throw err;
+  }
 }
 
 // ── JSON fallback helpers (dev local) ────────────────────────
@@ -122,7 +134,7 @@ function writeUsers(users) {
 async function dbGetUser(username) {
   if (remoto()) {
     const rows = await dbQuery(
-      'SELECT id, username, password_hash, created_at FROM users WHERE LOWER(username)=LOWER(?)',
+      'SELECT id, username, password_hash, created_at, hide_adult FROM users WHERE LOWER(username)=LOWER(?)',
       [username],
     );
     const row = rows[0];
@@ -133,9 +145,22 @@ async function dbGetUser(username) {
       username: row.username,
       passwordHash: row.password_hash,
       createdAt: Number(row.created_at),
+      hideAdult: Number(row.hide_adult) !== 0,
     };
   }
-  return readUsers().find(u => u.username.toLowerCase() === username.toLowerCase()) || null;
+  const u = readUsers().find(x => x.username.toLowerCase() === username.toLowerCase());
+  // Contas criadas antes da preferência existir caem no padrão (ocultar)
+  return u ? { hideAdult: true, ...u } : null;
+}
+
+async function dbSetHideAdult(userId, ocultar) {
+  if (remoto()) {
+    await dbQuery('UPDATE users SET hide_adult=? WHERE id=?', [ocultar ? 1 : 0, userId]);
+    return;
+  }
+  const users = readUsers();
+  const u = users.find(x => x.id === userId);
+  if (u) { u.hideAdult = ocultar; writeUsers(users); }
 }
 
 async function dbCreateUser(user) {
@@ -270,9 +295,32 @@ function requireAuth(req, res, next) {
 
 // ── Auth routes ───────────────────────────────────────────────
 
+// A preferência fica na sessão (cookie assinado) e não no banco a cada
+// requisição: são dezenas de consultas por tela, e o banco está em outra
+// região. Quem não está logado cai no padrão, que é ocultar.
+const ocultarAdulto = req => req.session?.hideAdult !== false;
+
 app.get('/api/auth/me', (req, res) => {
   if (!req.session.userId) return res.status(401).json({ error: 'Não autenticado' });
-  res.json({ userId: req.session.userId, username: req.session.username });
+  res.json({
+    userId: req.session.userId,
+    username: req.session.username,
+    hideAdult: ocultarAdulto(req),
+  });
+});
+
+app.post('/api/auth/settings', requireAuth, async (req, res) => {
+  const { hideAdult } = req.body || {};
+  if (typeof hideAdult !== 'boolean')
+    return res.status(400).json({ error: 'hideAdult deve ser booleano' });
+  try {
+    await dbSetHideAdult(req.session.userId, hideAdult);
+    req.session.hideAdult = hideAdult;
+    res.json({ ok: true, hideAdult });
+  } catch (err) {
+    console.error('[settings]', err);
+    res.status(500).json({ error: 'Erro ao salvar preferência' });
+  }
 });
 
 app.post('/api/auth/register', async (req, res) => {
@@ -290,11 +338,12 @@ app.post('/api/auth/register', async (req, res) => {
 
     const id           = crypto.randomUUID();
     const passwordHash = await bcrypt.hash(password, 10);
-    await dbCreateUser({ id, username: username.trim(), passwordHash, createdAt: Date.now() });
+    await dbCreateUser({ id, username: username.trim(), passwordHash, createdAt: Date.now(), hideAdult: true });
 
-    req.session.userId   = id;
-    req.session.username = username.trim();
-    res.json({ ok: true, username: username.trim() });
+    req.session.userId    = id;
+    req.session.username  = username.trim();
+    req.session.hideAdult = true;
+    res.json({ ok: true, username: username.trim(), hideAdult: true });
   } catch (err) {
     console.error('[register]', err);
     res.status(500).json({ error: 'Erro interno ao criar conta' });
@@ -313,9 +362,10 @@ app.post('/api/auth/login', async (req, res) => {
     const match = await bcrypt.compare(password, user.passwordHash);
     if (!match) return res.status(401).json({ error: 'Usuário ou senha incorretos' });
 
-    req.session.userId   = user.id;
-    req.session.username = user.username;
-    res.json({ ok: true, username: user.username });
+    req.session.userId    = user.id;
+    req.session.username  = user.username;
+    req.session.hideAdult = user.hideAdult !== false;
+    res.json({ ok: true, username: user.username, hideAdult: req.session.hideAdult });
   } catch (err) {
     console.error('[login]', err);
     res.status(500).json({ error: 'Erro interno ao fazer login' });
@@ -372,7 +422,7 @@ const JIKAN_GENRE_TO_ANILIST = {
 };
 
 // Campos pedidos em toda query AniList — o mapper abaixo depende de todos eles
-const ANILIST_MEDIA_FIELDS = `idMal id type format title { romaji english } coverImage { large }
+const ANILIST_MEDIA_FIELDS = `idMal id type format isAdult title { romaji english } coverImage { large }
         episodes averageScore description(asHtml: false) genres duration status
         startDate { year } studios(isMain: true) { nodes { name } }`;
 
@@ -390,17 +440,23 @@ function mapAnilistMedia(media) {
     studios:  a.studios?.nodes?.[0]?.name ? [{ name: a.studios.nodes[0].name }] : [],
     year:     a.startDate?.year || null,
     status:   a.status,
+    isAdult:  !!a.isAdult,
     _source:  'anilist',
   }));
 }
 
-async function anilistByGenre(genreId, page = 1) {
+// Literal dentro da consulta em vez de variável: evita declarar $isAdult em
+// cinco queries diferentes só para passar sempre o mesmo valor.
+const filtroAdulto = ocultar => (ocultar ? 'isAdult: false, ' : '');
+const semAdultos = itens => itens.filter(x => !x.isAdult);
+
+async function anilistByGenre(genreId, page = 1, ocultar = true) {
   const genreName = JIKAN_GENRE_TO_ANILIST[genreId];
   if (!genreName) throw new Error(`Gênero ${genreId} sem mapeamento`);
   const gql = `query ($genre: String, $page: Int, $perPage: Int) {
     Page(page: $page, perPage: $perPage) {
       pageInfo { hasNextPage }
-      media(type: ANIME, genre: $genre, sort: SCORE_DESC) {
+      media(type: ANIME, ${filtroAdulto(ocultar)}genre: $genre, sort: SCORE_DESC) {
         ${ANILIST_MEDIA_FIELDS}
       }
     }
@@ -417,10 +473,10 @@ async function anilistByGenre(genreId, page = 1) {
   return { data: mapAnilistMedia(p?.media || []), pagination: { has_next_page: p?.pageInfo?.hasNextPage ?? false } };
 }
 
-async function anilistSearch(query) {
+async function anilistSearch(query, ocultar = true) {
   const gql = `query ($search: String, $perPage: Int) {
     Page(perPage: $perPage) {
-      media(search: $search, type: ANIME, sort: SCORE_DESC) {
+      media(search: $search, type: ANIME, ${filtroAdulto(ocultar)}sort: SCORE_DESC) {
         ${ANILIST_MEDIA_FIELDS}
       }
     }
@@ -453,11 +509,11 @@ function currentSeason() {
   };
 }
 
-async function anilistSeasonNow(perPage = 25) {
+async function anilistSeasonNow(perPage = 25, ocultar = true) {
   const { season, year } = currentSeason();
   const gql = `query ($season: MediaSeason, $year: Int, $perPage: Int) {
     Page(perPage: $perPage) {
-      media(type: ANIME, season: $season, seasonYear: $year, sort: POPULARITY_DESC) {
+      media(type: ANIME, ${filtroAdulto(ocultar)}season: $season, seasonYear: $year, sort: POPULARITY_DESC) {
         ${ANILIST_MEDIA_FIELDS}
         nextAiringEpisode { airingAt }
       }
@@ -540,13 +596,19 @@ app.get('/api/related/:malId', async (req, res) => {
   const malId = parseInt(req.params.malId, 10);
   if (!Number.isInteger(malId) || malId <= 0) return res.status(400).json({ error: 'malId inválido' });
 
+  // O cache guarda a resposta completa e o filtro é aplicado por requisição,
+  // para a preferência de um usuário não vazar para os outros.
+  const filtrar = d => (ocultarAdulto(req)
+    ? { franchise: semAdultos(d.franchise), similar: semAdultos(d.similar) }
+    : d);
+
   const hit = relatedCache.get(malId);
-  if (hit && hit.expiresAt > Date.now()) return res.json(hit.data);
+  if (hit && hit.expiresAt > Date.now()) return res.json(filtrar(hit.data));
 
   try {
     const data = await anilistRelated(malId);
     relatedCache.set(malId, { data, expiresAt: Date.now() + CACHE_TTL });
-    res.json(data);
+    res.json(filtrar(data));
   } catch (err) {
     console.warn('[related] falhou:', err.message);
     res.status(502).json({ error: 'relacionados indisponíveis' });
@@ -556,9 +618,16 @@ app.get('/api/related/:malId', async (req, res) => {
 app.get('/api/jikan', async (req, res) => {
   const jikanPath = req.query.path;
   if (!jikanPath) return res.status(400).json({ error: 'path required' });
+  const ocultar = ocultarAdulto(req);
 
   try {
     const data = await jikanFetch(`${JIKAN}${jikanPath}`);
+    // O cache do jikanFetch guarda a resposta crua; o filtro é por requisição,
+    // senão a preferência de um usuário vazaria para os outros.
+    if (ocultar && Array.isArray(data?.data)) {
+      // No Jikan o marcador é o rating "Rx - Hentai"
+      return res.json({ ...data, data: data.data.filter(x => !/^rx/i.test(x?.rating || '')) });
+    }
     return res.json(data);
   } catch (err) {
     console.warn('[jikan] falhou, tentando AniList…', err.message);
@@ -570,15 +639,15 @@ app.get('/api/jikan', async (req, res) => {
   const page     = parseInt(urlObj.searchParams.get('page') || '1', 10);
 
   if (urlObj.pathname.startsWith('/seasons/now')) {
-    try { return res.json(await anilistSeasonNow()); }
+    try { return res.json(await anilistSeasonNow(25, ocultar)); }
     catch (e) { console.warn('[anilist] season falhou:', e.message); }
   }
   if (q) {
-    try { return res.json(await anilistSearch(q)); }
+    try { return res.json(await anilistSearch(q, ocultar)); }
     catch (e) { console.warn('[anilist] search falhou:', e.message); }
   }
   if (genreIds) {
-    try { return res.json(await anilistByGenre(parseInt(genreIds.split(',')[0], 10), page)); }
+    try { return res.json(await anilistByGenre(parseInt(genreIds.split(',')[0], 10), page, ocultar)); }
     catch (e) { console.warn('[anilist] genre falhou:', e.message); }
   }
 
@@ -696,7 +765,7 @@ app.delete('/api/reading/:malId', requireAuth, async (req, res) => {
 
 // Vai direto ao AniList: o fallback do proxy Jikan é fixo em type: ANIME
 // e devolveria animes numa busca de mangá.
-const ANILIST_MANGA_FIELDS = `idMal id type format countryOfOrigin title { romaji english } coverImage { large }
+const ANILIST_MANGA_FIELDS = `idMal id type format isAdult countryOfOrigin title { romaji english } coverImage { large }
         chapters volumes averageScore description(asHtml: false) genres status
         startDate { year } staff(perPage: 4) { edges { role node { name { full } } } }`;
 
@@ -728,6 +797,7 @@ function mapAnilistManga(media) {
         format:   a.format || 'MANGA',
         kind:     mangaKind(a),
         country:  a.countryOfOrigin || null,
+        isAdult:  !!a.isAdult,
         chapters: a.chapters || 0,
         volumes:  a.volumes || 0,
         score:    a.averageScore ? +(a.averageScore / 10).toFixed(2) : null,
@@ -742,10 +812,12 @@ function mapAnilistManga(media) {
 
 // O GraphQL rejeita variável declarada e não usada, então cada modo declara
 // só o que realmente aplica.
-async function anilistManga({ search, genre, country, format, page = 1, perPage }) {
+async function anilistManga({ search, genre, country, format, ocultar = true, page = 1, perPage }) {
   const decls = ['$page: Int', '$perPage: Int'];
   const args  = [];
   const vars  = { page, perPage };
+
+  if (ocultar) args.push('isAdult: false');
 
   if (country) {
     decls.push('$country: CountryCode');
@@ -795,7 +867,7 @@ app.get('/api/manga/search', async (req, res) => {
   const q = String(req.query.q || '').trim();
   if (!q) return res.status(400).json({ error: 'q required' });
   try {
-    const { data } = await anilistManga({ search: q, perPage: 24 });
+    const { data } = await anilistManga({ search: q, ocultar: ocultarAdulto(req), perPage: 24 });
     res.json({ data });
   } catch (err) {
     console.warn('[manga search] falhou:', err.message);
@@ -820,11 +892,14 @@ const popularMangaCache = new Map();
 
 app.get('/api/manga/popular', async (req, res) => {
   const { country, format } = reqOrigin(req);
-  const key = `${country}|${format}`;
+  const ocultar = ocultarAdulto(req);
+  // A preferência entra na chave: o filtro acontece na consulta, então as duas
+  // variantes são listas diferentes e não podem compartilhar a mesma entrada.
+  const key = `${country}|${format}|${ocultar}`;
   const hit = popularMangaCache.get(key);
   if (hit && hit.expiresAt > Date.now()) return res.json({ data: hit.data });
   try {
-    const { data } = await anilistManga({ country, format, perPage: 18 });
+    const { data } = await anilistManga({ country, format, ocultar, perPage: 18 });
     popularMangaCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL });
     res.json({ data });
   } catch (err) {
@@ -838,7 +913,7 @@ app.get('/api/manga/genre', async (req, res) => {
   const page  = Math.max(1, parseInt(req.query.page || '1', 10) || 1);
   if (!genre) return res.status(400).json({ error: 'genre required' });
   try {
-    res.json(await anilistManga({ genre, ...reqOrigin(req), page, perPage: 12 }));
+    res.json(await anilistManga({ genre, ...reqOrigin(req), ocultar: ocultarAdulto(req), page, perPage: 12 }));
   } catch (err) {
     console.warn('[manga genre] falhou:', err.message);
     res.status(502).json({ error: 'recomendações indisponíveis' });
@@ -859,7 +934,7 @@ const MANGA_RELATION_LABELS = {
   SUMMARY:     'Resumo',
 };
 
-const ANILIST_ANY_FIELDS = `idMal id type format countryOfOrigin title { romaji english } coverImage { large }
+const ANILIST_ANY_FIELDS = `idMal id type format isAdult countryOfOrigin title { romaji english } coverImage { large }
         episodes duration chapters volumes averageScore description(asHtml: false) genres status
         startDate { year } studios(isMain: true) { nodes { name } }
         staff(perPage: 4) { edges { role node { name { full } } } }`;
@@ -928,13 +1003,17 @@ app.get('/api/manga/related/:malId', async (req, res) => {
   const malId = parseInt(req.params.malId, 10);
   if (!Number.isInteger(malId) || malId === 0) return res.status(400).json({ error: 'malId inválido' });
 
+  const filtrar = d => (ocultarAdulto(req)
+    ? { franchise: semAdultos(d.franchise), similar: semAdultos(d.similar) }
+    : d);
+
   const hit = mangaRelatedCache.get(malId);
-  if (hit && hit.expiresAt > Date.now()) return res.json(hit.data);
+  if (hit && hit.expiresAt > Date.now()) return res.json(filtrar(hit.data));
 
   try {
     const data = await anilistMangaRelated(malId);
     mangaRelatedCache.set(malId, { data, expiresAt: Date.now() + CACHE_TTL });
-    res.json(data);
+    res.json(filtrar(data));
   } catch (err) {
     console.warn('[manga related] falhou:', err.message);
     res.status(502).json({ error: 'relacionados indisponíveis' });

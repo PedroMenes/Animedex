@@ -97,7 +97,8 @@ function updateStats() {
   const counts = { watching: 0, completed: 0, plan_to_watch: 0, on_hold: 0, dropped: 0 };
   let scoreSum = 0, scoreCount = 0;
 
-  myList.forEach(a => {
+  // Conta o que esta visivel: numero diferente do que aparece confunde
+  visiveis(myList).forEach(a => {
     if (counts[a.status] !== undefined) counts[a.status]++;
     if (a.userScore > 0) { scoreSum += a.userScore; scoreCount++; }
   });
@@ -313,14 +314,59 @@ function animeCardHTML(entry) {
 }
 
 // ── Dashboard ─────────────────────────────────────────────────
+// ── Preferência: ocultar obras adultas ────────────────────────
+// O servidor já filtra busca, temporada e recomendações na própria consulta;
+// aqui fica o que o usuário salvou antes de ligar a opção.
+let hideAdult = true;
+const visiveis = arr => (hideAdult ? arr.filter(e => !e.isAdult) : arr);
+
+function aplicarPrefAdulto(valor) {
+  hideAdult = valor !== false;
+  const box = document.getElementById('pref-hide-adult');
+  if (box) box.checked = hideAdult;
+}
+
+document.getElementById('pref-hide-adult')?.addEventListener('change', async function () {
+  const antes = hideAdult;
+  hideAdult = this.checked;
+
+  // As listas de descoberta foram buscadas com a preferência anterior,
+  // então os caches do cliente ficam inválidos ao trocar.
+  popularMangaCache = new Map();
+  relatedCache.clear();
+  mangaRecoShown = new Set();
+  mangaRecoPage  = 1;
+
+  renderDashboard();
+  renderList();
+  renderReading();
+  if (activeMangaGenre) fetchMangaReco(false);
+
+  try {
+    const res = await fetch(`${API_BASE}/auth/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hideAdult }),
+    });
+    if (!res.ok) throw new Error('falha');
+    toast(hideAdult ? 'Obras adultas ocultas' : 'Obras adultas visíveis', 'success');
+  } catch {
+    // Não salvou no servidor: desfaz para a tela não mentir sobre o estado
+    aplicarPrefAdulto(antes);
+    renderDashboard(); renderList(); renderReading();
+    toast('Não foi possível salvar a preferência', 'error');
+  }
+});
+
 function renderDashboard() {
   updateStats();
 
   const watchingRow = document.getElementById('watching-row');
   const recentRow   = document.getElementById('recent-row');
 
-  const watching = myList.filter(a => a.status === 'watching');
-  const recent   = [...myList].sort((a, b) => b.addedAt - a.addedAt).slice(0, 10);
+  const naTela   = visiveis(myList);
+  const watching = naTela.filter(a => a.status === 'watching');
+  const recent   = [...naTela].sort((a, b) => b.addedAt - a.addedAt).slice(0, 10);
 
   watchingRow.innerHTML = watching.length
     ? watching.map(animeCardHTML).join('')
@@ -458,9 +504,10 @@ function renderList() {
   updateStats();
   const grid = document.getElementById('list-grid');
 
+  const base = visiveis(myList);
   let items = currentFilter === 'all'
-    ? [...myList]
-    : myList.filter(a => a.status === currentFilter);
+    ? [...base]
+    : base.filter(a => a.status === currentFilter);
 
   items.sort((a, b) => {
     if (currentSort === 'date_desc') return b.addedAt - a.addedAt;
@@ -634,6 +681,7 @@ function populateModal(data, entry) {
   document.getElementById('form-duration').value  = data.duration || 24;
   document.getElementById('form-studio').value    = data.studio || '';
   document.getElementById('form-year').value      = data.year || '';
+  document.getElementById('form-is-adult').value  = data.isAdult ? '1' : '';
 
   const epTotal = data.episodes ? `/ ${data.episodes}` : '/ ?';
   document.getElementById('ep-total').textContent = epTotal;
@@ -755,6 +803,7 @@ modalForm.addEventListener('submit', e => {
   const duration = +document.getElementById('form-duration').value || 24;
   const studio   = document.getElementById('form-studio').value;
   const year     = document.getElementById('form-year').value;
+  const isAdult  = document.getElementById('form-is-adult').value === '1';
   const scores   = {
     story:      +document.getElementById('score-story').value,
     animation:  +document.getElementById('score-animation').value,
@@ -780,7 +829,7 @@ modalForm.addEventListener('submit', e => {
 
   const idx = myList.findIndex(e => e.malId === malId);
   const entry = {
-    malId, title, image, synopsis, genres, duration, studio, year,
+    malId, title, image, synopsis, genres, duration, studio, year, isAdult,
     synopsisPt: synopsisPtCache.get(synopsisKey('anime', malId)) || prevEntry?.synopsisPt || '',
     totalEpisodes: episodes,
     malScore,
@@ -998,23 +1047,24 @@ refreshSearchButtons = function() {
 
 // ── Stats ─────────────────────────────────────────────────────
 function renderStats() {
-  const totalEps   = myList.reduce((s, e) => s + (e.epWatched || 0), 0);
-  const totalMins  = myList.reduce((s, e) => s + (e.epWatched || 0) * (e.duration || 24), 0);
+  const lista = visiveis(myList);
+  const totalEps   = lista.reduce((s, e) => s + (e.epWatched || 0), 0);
+  const totalMins  = lista.reduce((s, e) => s + (e.epWatched || 0) * (e.duration || 24), 0);
   const totalHours = (totalMins / 60).toFixed(1);
-  const scored     = myList.filter(e => e.userScore > 0);
+  const scored     = lista.filter(e => e.userScore > 0);
   const avg        = scored.length ? (scored.reduce((s,e) => s + e.userScore, 0) / scored.length).toFixed(1) : '—';
 
   document.getElementById('stat-hours').textContent  = totalHours;
   document.getElementById('stat-eps').textContent    = totalEps;
-  document.getElementById('stat-total').textContent  = myList.length;
+  document.getElementById('stat-total').textContent  = lista.length;
   document.getElementById('stat-avg').textContent    = avg;
 
   const statusCounts = {
-    'Assistindo': myList.filter(e=>e.status==='watching').length,
-    'Completo':   myList.filter(e=>e.status==='completed').length,
-    'Planejado':  myList.filter(e=>e.status==='plan_to_watch').length,
-    'Em Pausa':   myList.filter(e=>e.status==='on_hold').length,
-    'Dropado':    myList.filter(e=>e.status==='dropped').length,
+    'Assistindo': lista.filter(e=>e.status==='watching').length,
+    'Completo':   lista.filter(e=>e.status==='completed').length,
+    'Planejado':  lista.filter(e=>e.status==='plan_to_watch').length,
+    'Em Pausa':   lista.filter(e=>e.status==='on_hold').length,
+    'Dropado':    lista.filter(e=>e.status==='dropped').length,
   };
   const statusColors = ['var(--st-watching)','var(--st-completed)','var(--st-planned)','var(--st-onhold)','var(--st-dropped)'];
   const statusMax = Math.max(...Object.values(statusCounts), 1);
@@ -1028,7 +1078,7 @@ function renderStats() {
     </div>`).join('');
 
   const genreMap = {};
-  myList.forEach(e => (e.genres || []).forEach(g => { genreMap[g] = (genreMap[g]||0)+1; }));
+  lista.forEach(e => (e.genres || []).forEach(g => { genreMap[g] = (genreMap[g]||0)+1; }));
   const topGenres = Object.entries(genreMap).sort((a,b)=>b[1]-a[1]).slice(0,8);
   const genreMax = topGenres[0]?.[1] || 1;
   document.getElementById('chart-genres').innerHTML = topGenres.length
@@ -1045,7 +1095,7 @@ function renderStats() {
       }).join('')
     : '<div class="empty-chart">Adicione animes para ver gêneros</div>';
 
-  const scoreBuckets = Array.from({length:10}, (_,i) => myList.filter(e=>e.userScore===i+1).length);
+  const scoreBuckets = Array.from({length:10}, (_,i) => lista.filter(e=>e.userScore===i+1).length);
   const scoreMax = Math.max(...scoreBuckets, 1);
   document.getElementById('chart-scores').innerHTML = `<div class="score-hist">${
     scoreBuckets.map((c,i) => `
@@ -1062,7 +1112,7 @@ function renderStats() {
   });
   const monthCounts = {};
   months.forEach(m => { monthCounts[m.key] = 0; });
-  myList.forEach(e => (e.episodeLog||[]).forEach(ep => {
+  lista.forEach(e => (e.episodeLog||[]).forEach(ep => {
     const k = new Date(ep.watchedAt).toISOString().slice(0,7);
     if (monthCounts[k] !== undefined) monthCounts[k]++;
   }));
@@ -1074,7 +1124,7 @@ function renderStats() {
       <span class="month-label">${m.label}</span>
     </div>`).join('');
 
-  const top5 = [...myList].filter(e=>e.userScore>0).sort((a,b)=>b.userScore-a.userScore).slice(0,5);
+  const top5 = [...lista].filter(e=>e.userScore>0).sort((a,b)=>b.userScore-a.userScore).slice(0,5);
   document.getElementById('chart-top5').innerHTML = top5.length
     ? top5.map((e,i) => {
         const sub = cardSubtitle(e);
@@ -1271,7 +1321,7 @@ function renderReading() {
   updateReadingCounts();
   const grid = document.getElementById('reading-grid');
 
-  let items = myReading.filter(e =>
+  let items = visiveis(myReading).filter(e =>
     (readingFilter === 'all' || e.status === readingFilter) &&
     (readingFormat === 'all' || readingKind(e) === readingFormat));
 
@@ -1564,6 +1614,7 @@ readingForm.addEventListener('submit', e => {
     format: data.format || 'MANGA',
     kind:    readingKind(data),
     country: data.country || null,
+    isAdult: !!data.isAdult,
     synopsis: data.synopsis || '',
     synopsisPt: synopsisPtCache.get(synopsisKey('manga', malId))
              || (idx >= 0 ? myReading[idx].synopsisPt : '') || '',
@@ -1957,8 +2008,9 @@ async function init() {
   try {
     const res = await fetch('/api/auth/me');
     if (!res.ok) { showAuthScreen(); return; }
-    const { username } = await res.json();
-    hideAuthScreen(username);
+    const me = await res.json();
+    aplicarPrefAdulto(me.hideAdult);
+    hideAuthScreen(me.username);
     await loadUserData();
   } catch {
     showAuthScreen();
