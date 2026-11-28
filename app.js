@@ -317,8 +317,16 @@ function animeCardHTML(entry) {
 // ── Preferência: ocultar obras adultas ────────────────────────
 // O servidor já filtra busca, temporada e recomendações na própria consulta;
 // aqui fica o que o usuário salvou antes de ligar a opção.
+// O `isAdult` da API cobre só hentai; o que aparece em tela num anime de
+// temporada vem do gênero Ecchi. Checar o gênero também alcança as obras
+// salvas antes desta opção existir, que não têm a marcação gravada.
+const GENEROS_SENSIVEIS = ['Ecchi', 'Hentai'];
+const nomeGenero = g => (typeof g === 'string' ? g : g?.name || '');
+const ehSensivel = e =>
+  !!e?.isAdult || (e?.genres || []).some(g => GENEROS_SENSIVEIS.includes(nomeGenero(g)));
+
 let hideAdult = true;
-const visiveis = arr => (hideAdult ? arr.filter(e => !e.isAdult) : arr);
+const visiveis = arr => (hideAdult ? arr.filter(e => !ehSensivel(e)) : arr);
 
 function aplicarPrefAdulto(valor) {
   hideAdult = valor !== false;
@@ -349,7 +357,7 @@ document.getElementById('pref-hide-adult')?.addEventListener('change', async fun
       body: JSON.stringify({ hideAdult }),
     });
     if (!res.ok) throw new Error('falha');
-    toast(hideAdult ? 'Obras adultas ocultas' : 'Obras adultas visíveis', 'success');
+    toast(hideAdult ? 'Conteúdo sensível oculto' : 'Conteúdo sensível visível', 'success');
   } catch {
     // Não salvou no servidor: desfaz para a tela não mentir sobre o estado
     aplicarPrefAdulto(antes);

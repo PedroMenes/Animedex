@@ -445,10 +445,21 @@ function mapAnilistMedia(media) {
   }));
 }
 
-// Literal dentro da consulta em vez de variável: evita declarar $isAdult em
-// cinco queries diferentes só para passar sempre o mesmo valor.
-const filtroAdulto = ocultar => (ocultar ? 'isAdult: false, ' : '');
-const semAdultos = itens => itens.filter(x => !x.isAdult);
+// O `isAdult` do AniList cobre só hentai e doujinshi, que não vão ao ar na TV:
+// numa temporada inteira de anime ele costuma marcar zero títulos. O que de
+// fato constrange em tela vem do gênero Ecchi, então os dois são filtrados.
+const GENEROS_SENSIVEIS = ['Ecchi', 'Hentai'];
+
+// Literais dentro da consulta em vez de variáveis: evita declarar $isAdult e
+// $genre_not_in em cinco queries só para passar sempre o mesmo valor.
+const filtroAdulto = ocultar =>
+  (ocultar ? 'isAdult: false, genre_not_in: ["Ecchi", "Hentai"], ' : '');
+
+// Os gêneros chegam como string (AniList) ou como { name } (formato Jikan)
+const nomeGenero = g => (typeof g === 'string' ? g : g?.name || '');
+const ehSensivel = x =>
+  !!x?.isAdult || (x?.genres || []).some(g => GENEROS_SENSIVEIS.includes(nomeGenero(g)));
+const semAdultos = itens => itens.filter(x => !ehSensivel(x));
 
 async function anilistByGenre(genreId, page = 1, ocultar = true) {
   const genreName = JIKAN_GENRE_TO_ANILIST[genreId];
@@ -625,8 +636,11 @@ app.get('/api/jikan', async (req, res) => {
     // O cache do jikanFetch guarda a resposta crua; o filtro é por requisição,
     // senão a preferência de um usuário vazaria para os outros.
     if (ocultar && Array.isArray(data?.data)) {
-      // No Jikan o marcador é o rating "Rx - Hentai"
-      return res.json({ ...data, data: data.data.filter(x => !/^rx/i.test(x?.rating || '')) });
+      // No Jikan o marcador é o rating "Rx - Hentai"; o gênero pega o resto
+      return res.json({
+        ...data,
+        data: data.data.filter(x => !/^rx/i.test(x?.rating || '') && !ehSensivel(x)),
+      });
     }
     return res.json(data);
   } catch (err) {
@@ -817,7 +831,7 @@ async function anilistManga({ search, genre, country, format, ocultar = true, pa
   const args  = [];
   const vars  = { page, perPage };
 
-  if (ocultar) args.push('isAdult: false');
+  if (ocultar) args.push('isAdult: false', 'genre_not_in: ["Ecchi", "Hentai"]');
 
   if (country) {
     decls.push('$country: CountryCode');
