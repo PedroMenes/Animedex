@@ -5,3 +5,6 @@ users.json
 users.json.tmp
 .session-secret
 .env
+
+# Qualquer variante de arquivo de ambiente, não só `.env`
+*.env
