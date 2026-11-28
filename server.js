@@ -1,3 +1,6 @@
+// Em produção as variáveis vêm do painel; o .env só existe em desenvolvimento
+require('dotenv').config();
+
 const express    = require('express');
 const fs         = require('fs');
 const path       = require('path');
@@ -5,6 +8,7 @@ const bcrypt     = require('bcryptjs');
 const session    = require('cookie-session');
 const crypto     = require('crypto');
 const { createClient } = require('@libsql/client');
+const { Pool }   = require('pg');
 
 const app        = express();
 const PORT       = process.env.PORT || 3131;
@@ -12,42 +16,84 @@ const DB_FILE    = path.join(__dirname, 'data.json');
 const USERS_FILE = path.join(__dirname, 'users.json');
 const SECRET_FILE= path.join(__dirname, '.session-secret');
 
-// ── Turso (produção) vs JSON (dev local) ──────────────────────
+// ── Escolha do banco: Supabase > Turso > JSON local ───────────
+// A ordem importa: produção só tem TURSO_* definido, então continua no Turso
+// mesmo com este código em mãos. O Supabase só entra onde DATABASE_URL existir.
 let turso = null;
-if (process.env.TURSO_URL && process.env.TURSO_TOKEN) {
+let pool  = null;
+
+if (process.env.DATABASE_URL) {
+  // O Supabase exige SSL; um Postgres local (docker, testes) não tem certificado,
+  // então o SSL é desligado para localhost e ligado para qualquer host remoto.
+  const local = /@(localhost|127\.0\.0\.1)[:/]/.test(process.env.DATABASE_URL);
+  pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: local ? false : { rejectUnauthorized: false },
+  });
+  console.log(`[db] usando PostgreSQL${local ? ' local' : ' (Supabase)'}`);
+} else if (process.env.TURSO_URL && process.env.TURSO_TOKEN) {
   turso = createClient({ url: process.env.TURSO_URL, authToken: process.env.TURSO_TOKEN });
   console.log('[db] usando Turso');
 } else {
-  console.log('[db] usando JSON local (TURSO_URL não definido)');
+  console.log('[db] usando JSON local (nenhum banco remoto configurado)');
 }
 
-async function initTurso() {
-  if (!turso) return;
-  await turso.batch([
-    { sql: `CREATE TABLE IF NOT EXISTS users (
-              id TEXT PRIMARY KEY,
-              username TEXT UNIQUE NOT NULL,
-              password_hash TEXT NOT NULL,
-              created_at INTEGER NOT NULL
-            )`, args: [] },
-    { sql: `CREATE TABLE IF NOT EXISTS lists (
-              user_id TEXT NOT NULL,
-              mal_id  INTEGER NOT NULL,
-              data    TEXT NOT NULL,
-              updated_at INTEGER NOT NULL,
-              PRIMARY KEY (user_id, mal_id)
-            )`, args: [] },
+const remoto = () => !!(pool || turso);
+
+// O PostgreSQL numera os marcadores ($1, $2…) e o libSQL usa `?`. Converter
+// aqui permite escrever cada consulta uma única vez, para os dois bancos.
+const paraPg = sql => { let n = 0; return sql.replace(/\?/g, () => `$${++n}`); };
+
+async function dbQuery(sql, args = []) {
+  if (pool)  return (await pool.query(paraPg(sql), args)).rows;
+  if (turso) return (await turso.execute({ sql, args })).rows;
+  return [];
+}
+
+// No Supabase a coluna `data` é JSONB e o driver já devolve objeto;
+// no Turso ela é TEXT e precisa ser interpretada.
+const parseData = d => (typeof d === 'string' ? JSON.parse(d) : d);
+
+async function initDb() {
+  if (!remoto()) return;
+
+  // Mesma estrutura nos dois bancos, com os tipos de cada um. Atenção ao
+  // timestamp: Date.now() passa de 1,7 × 10^12 e estoura o INTEGER de 32 bits
+  // do PostgreSQL, então lá a coluna precisa ser BIGINT.
+  const json  = pool ? 'JSONB'  : 'TEXT';
+  const epoch = pool ? 'BIGINT' : 'INTEGER';
+
+  const ddl = [
+    `CREATE TABLE IF NOT EXISTS users (
+       id            TEXT PRIMARY KEY,
+       username      TEXT UNIQUE NOT NULL,
+       password_hash TEXT NOT NULL,
+       created_at    ${epoch} NOT NULL
+     )`,
+    `CREATE TABLE IF NOT EXISTS lists (
+       user_id    TEXT NOT NULL,
+       mal_id     INTEGER NOT NULL,
+       data       ${json} NOT NULL,
+       updated_at ${epoch} NOT NULL,
+       PRIMARY KEY (user_id, mal_id)
+     )`,
     // Tabela própria: no MAL os IDs de anime e mangá são espaços separados
     // (mal_id 21 é One Piece como anime e Death Note como mangá), então
     // guardar os dois em `lists` sobrescreveria um com o outro.
-    { sql: `CREATE TABLE IF NOT EXISTS reading (
-              user_id TEXT NOT NULL,
-              mal_id  INTEGER NOT NULL,
-              data    TEXT NOT NULL,
-              updated_at INTEGER NOT NULL,
-              PRIMARY KEY (user_id, mal_id)
-            )`, args: [] },
-  ], 'write');
+    `CREATE TABLE IF NOT EXISTS reading (
+       user_id    TEXT NOT NULL,
+       mal_id     INTEGER NOT NULL,
+       data       ${json} NOT NULL,
+       updated_at ${epoch} NOT NULL,
+       PRIMARY KEY (user_id, mal_id)
+     )`,
+  ];
+
+  if (pool) {
+    for (const sql of ddl) await pool.query(sql);
+    return;
+  }
+  await turso.batch(ddl.map(sql => ({ sql, args: [] })), 'write');
 }
 
 // ── JSON fallback helpers (dev local) ────────────────────────
@@ -74,24 +120,30 @@ function writeUsers(users) {
 
 // ── DB abstraction (Turso ou JSON) ────────────────────────────
 async function dbGetUser(username) {
-  if (turso) {
-    const r = await turso.execute({
-      sql: 'SELECT id, username, password_hash, created_at FROM users WHERE LOWER(username)=LOWER(?)',
-      args: [username],
-    });
-    if (!r.rows[0]) return null;
-    const row = r.rows[0];
-    return { id: row.id, username: row.username, passwordHash: row.password_hash, createdAt: row.created_at };
+  if (remoto()) {
+    const rows = await dbQuery(
+      'SELECT id, username, password_hash, created_at FROM users WHERE LOWER(username)=LOWER(?)',
+      [username],
+    );
+    const row = rows[0];
+    if (!row) return null;
+    // O pg devolve BIGINT como string, para não perder precisão
+    return {
+      id: row.id,
+      username: row.username,
+      passwordHash: row.password_hash,
+      createdAt: Number(row.created_at),
+    };
   }
   return readUsers().find(u => u.username.toLowerCase() === username.toLowerCase()) || null;
 }
 
 async function dbCreateUser(user) {
-  if (turso) {
-    await turso.execute({
-      sql: 'INSERT INTO users (id, username, password_hash, created_at) VALUES (?,?,?,?)',
-      args: [user.id, user.username, user.passwordHash, user.createdAt],
-    });
+  if (remoto()) {
+    await dbQuery(
+      'INSERT INTO users (id, username, password_hash, created_at) VALUES (?,?,?,?)',
+      [user.id, user.username, user.passwordHash, user.createdAt],
+    );
     return;
   }
   const users = readUsers();
@@ -100,34 +152,31 @@ async function dbCreateUser(user) {
 }
 
 async function dbUsernameExists(username) {
-  if (turso) {
-    const r = await turso.execute({
-      sql: 'SELECT 1 FROM users WHERE LOWER(username)=LOWER(?)',
-      args: [username],
-    });
-    return r.rows.length > 0;
+  if (remoto()) {
+    const rows = await dbQuery('SELECT 1 FROM users WHERE LOWER(username)=LOWER(?)', [username]);
+    return rows.length > 0;
   }
   return readUsers().some(u => u.username.toLowerCase() === username.toLowerCase());
 }
 
 async function dbGetList(userId) {
-  if (turso) {
-    const r = await turso.execute({
-      sql: 'SELECT data FROM lists WHERE user_id=? ORDER BY updated_at DESC',
-      args: [userId],
-    });
-    return r.rows.map(row => JSON.parse(row.data));
+  if (remoto()) {
+    const rows = await dbQuery(
+      'SELECT data FROM lists WHERE user_id=? ORDER BY updated_at DESC',
+      [userId],
+    );
+    return rows.map(row => parseData(row.data));
   }
   return readDB()[userId] || [];
 }
 
 async function dbUpsertEntry(userId, entry) {
-  if (turso) {
-    await turso.execute({
-      sql: `INSERT INTO lists (user_id, mal_id, data, updated_at) VALUES (?,?,?,?)
-            ON CONFLICT(user_id, mal_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at`,
-      args: [userId, entry.malId, JSON.stringify(entry), Date.now()],
-    });
+  if (remoto()) {
+    await dbQuery(
+      `INSERT INTO lists (user_id, mal_id, data, updated_at) VALUES (?,?,?,?)
+       ON CONFLICT(user_id, mal_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at`,
+      [userId, entry.malId, JSON.stringify(entry), Date.now()],
+    );
     return;
   }
   const db   = readDB();
@@ -139,11 +188,8 @@ async function dbUpsertEntry(userId, entry) {
 }
 
 async function dbDeleteEntry(userId, malId) {
-  if (turso) {
-    await turso.execute({
-      sql: 'DELETE FROM lists WHERE user_id=? AND mal_id=?',
-      args: [userId, malId],
-    });
+  if (remoto()) {
+    await dbQuery('DELETE FROM lists WHERE user_id=? AND mal_id=?', [userId, malId]);
     return;
   }
   const db   = readDB();
@@ -156,23 +202,23 @@ async function dbDeleteEntry(userId, malId) {
 const readingKey = userId => `reading:${userId}`;
 
 async function dbGetReading(userId) {
-  if (turso) {
-    const r = await turso.execute({
-      sql: 'SELECT data FROM reading WHERE user_id=? ORDER BY updated_at DESC',
-      args: [userId],
-    });
-    return r.rows.map(row => JSON.parse(row.data));
+  if (remoto()) {
+    const rows = await dbQuery(
+      'SELECT data FROM reading WHERE user_id=? ORDER BY updated_at DESC',
+      [userId],
+    );
+    return rows.map(row => parseData(row.data));
   }
   return readDB()[readingKey(userId)] || [];
 }
 
 async function dbUpsertReading(userId, entry) {
-  if (turso) {
-    await turso.execute({
-      sql: `INSERT INTO reading (user_id, mal_id, data, updated_at) VALUES (?,?,?,?)
-            ON CONFLICT(user_id, mal_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at`,
-      args: [userId, entry.malId, JSON.stringify(entry), Date.now()],
-    });
+  if (remoto()) {
+    await dbQuery(
+      `INSERT INTO reading (user_id, mal_id, data, updated_at) VALUES (?,?,?,?)
+       ON CONFLICT(user_id, mal_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at`,
+      [userId, entry.malId, JSON.stringify(entry), Date.now()],
+    );
     return;
   }
   const db   = readDB();
@@ -184,11 +230,8 @@ async function dbUpsertReading(userId, entry) {
 }
 
 async function dbDeleteReading(userId, malId) {
-  if (turso) {
-    await turso.execute({
-      sql: 'DELETE FROM reading WHERE user_id=? AND mal_id=?',
-      args: [userId, malId],
-    });
+  if (remoto()) {
+    await dbQuery('DELETE FROM reading WHERE user_id=? AND mal_id=?', [userId, malId]);
     return;
   }
   const db = readDB();
@@ -899,6 +942,6 @@ app.get('/api/manga/related/:malId', async (req, res) => {
 });
 
 // ── Start ─────────────────────────────────────────────────────
-initTurso()
+initDb()
   .then(() => app.listen(PORT, () => console.log(`AnimeDex rodando em http://localhost:${PORT}`)))
-  .catch(err => { console.error('[initTurso]', err); process.exit(1); });
+  .catch(err => { console.error('[initDb]', err); process.exit(1); });
