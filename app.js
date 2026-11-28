@@ -569,6 +569,7 @@ function openModal(malId) {
     duration: entry.duration || 24,
     studio:   entry.studio || '',
     year:     entry.year || '',
+    isAdult:  !!entry.isAdult,
   }, entry);
 }
 
@@ -586,6 +587,8 @@ function openModalFromSearch(animeData, inList) {
     duration: parseDuration(animeData.duration),
     studio:   animeData.studios?.[0]?.name || existing?.studio || '',
     year:     animeData.year || animeData.aired?.prop?.from?.year || existing?.year || '',
+    // Sem isto a marcação se perderia ao adicionar pela busca ou por um card
+    isAdult:  !!animeData.isAdult || !!existing?.isAdult,
   }, existing || null);
 }
 
