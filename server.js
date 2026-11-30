@@ -278,7 +278,7 @@ app.use(express.json());
 // Sessão no próprio cookie (assinado): o store em memória do express-session
 // morria a cada restart/deploy, deslogando todo mundo. Aqui só trafegam
 // userId e username, então cabe de sobra no cookie e não há consulta ao banco
-// por requisição — o express.static abaixo é servido por este mesmo middleware.
+// por requisição — os arquivos do frontend abaixo passam por este mesmo middleware.
 app.use(session({
   name: 'animedex.sid',
   keys: [getSessionSecret()],
@@ -286,7 +286,19 @@ app.use(session({
   sameSite: 'lax',
   maxAge: 7 * 24 * 60 * 60 * 1000,
 }));
-app.use(express.static(__dirname));
+
+// Lista explícita: a raiz do projeto também guarda o código do servidor,
+// users.json, data.json e node_modules, então a pasta nunca pode ser publicada
+// inteira. Todo asset novo do frontend precisa entrar aqui.
+const FRONTEND_FILES = ['index.html', 'app.js', 'style.css', 'favicon.svg'];
+for (const file of FRONTEND_FILES) {
+  const route = file === 'index.html' ? ['/', '/index.html'] : `/${file}`;
+  app.get(route, (req, res, next) => {
+    res.sendFile(file, { root: __dirname }, err => {
+      if (err && !res.headersSent) next(err);
+    });
+  });
+}
 
 function requireAuth(req, res, next) {
   if (!req.session.userId) return res.status(401).json({ error: 'Não autenticado' });
