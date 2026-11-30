@@ -52,6 +52,21 @@ SELECT c.relname                     AS tabela,
 
 -- Esperado: rls_ativo = true nas três, dono = postgres.
 
+-- A segunda camada: quais privilégios os papéis públicos realmente têm.
+-- Esta consulta é a prova mais forte, porque mostra a ausência de SELECT.
+
+SELECT grantee,
+       table_name,
+       string_agg(privilege_type, ', ' ORDER BY privilege_type) AS privilegios
+  FROM information_schema.role_table_grants
+ WHERE table_schema = 'public'
+   AND grantee IN ('anon', 'authenticated')
+ GROUP BY grantee, table_name
+ ORDER BY table_name, grantee;
+
+-- Esperado: apenas REFERENCES, TRIGGER, TRUNCATE — nenhum SELECT, INSERT,
+-- UPDATE ou DELETE. Esses três não permitem ler nem gravar dado algum.
+
 
 -- ------------------------------------------------------------
 -- 3. DEMONSTRAÇÃO AO VIVO
